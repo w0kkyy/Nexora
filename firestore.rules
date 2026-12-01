@@ -1,0 +1,702 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // 1. АДМИНИСТРАТОРЫ
+    // ==========================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        request.auth.uid in [
+          'GmkW2KoNIIT10xfwTWhibU28d5j2'
+        ];
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() &&
+        request.auth.uid == userId;
+    }
+
+    function onlyChanged(keys) {
+      return request.resource.data
+        .diff(resource.data)
+        .affectedKeys()
+        .hasOnly(keys);
+    }
+
+    function hasNoPrivilegedFields() {
+      // При создании документа пользователь не может задать системные поля.
+      return !request.resource.data.keys().hasAny([
+        'admin',
+        'isAdmin',
+        'role',
+        'permissions',
+        'banned',
+        'banReason',
+        'bannedAt',
+        'subTier',
+        'subExpiresAt',
+        'restrictions',
+        'arcadeBalance', 'cosmeticsInventory', 'equippedCosmetics'
+      ]);
+    }
+
+
+    function hasValidEquippedCosmetics(data) {
+      let inventory = data.get('cosmeticsInventory', []);
+      let equipped = data.get('equippedCosmetics', {});
+      return inventory is list && equipped is map &&
+        equipped.keys().hasOnly(['frame', 'badge', 'theme']) &&
+        (!('frame' in equipped) ||
+          (equipped.frame in ['frame_cyan','frame_violet','frame_gold','frame_glitch','frame_ember'] && inventory.hasAny([equipped.frame]))) &&
+        (!('badge' in equipped) ||
+          (equipped.badge in ['badge_star','badge_crown','badge_pixel','badge_gamepad','badge_dragon','badge_planet','badge_music','badge_shield','badge_code','badge_comet'] && inventory.hasAny([equipped.badge]))) &&
+        (!('theme' in equipped) ||
+          (equipped.theme in ['theme_aurora','theme_midnight','theme_arcade','theme_forest','theme_sunset'] && inventory.hasAny([equipped.theme])));
+    }
+
+    function hasNoPrivilegedChanges() {
+      // При обновлении защищаем именно изменяемые поля.
+      // Наличие уже выданной администратором подписки не блокирует
+      // обычное редактирование профиля.
+      return !request.resource.data.diff(resource.data)
+        .affectedKeys().hasAny([
+          'admin',
+          'isAdmin',
+          'role',
+          'permissions',
+          'banned',
+          'banReason',
+          'bannedAt',
+          'subTier',
+          'subExpiresAt',
+          'restrictions',
+          'arcadeBalance', 'cosmeticsInventory'
+        ]);
+    }
+
+    function hasActiveTier(data, tier) {
+      return data.get('subTier', '') == tier &&
+        data.get('subExpiresAt', 0) is number &&
+        data.get('subExpiresAt', 0) > request.time.toMillis();
+    }
+
+    function isValidProfileStyle(data) {
+      return data.profileStyle is map &&
+        data.profileStyle.keys().hasOnly(['theme', 'coverUrl', 'nickEffect']) &&
+        data.profileStyle.keys().hasAll(['theme', 'coverUrl']) &&
+        (!('nickEffect' in data.profileStyle) || (data.profileStyle.nickEffect is string && data.profileStyle.nickEffect in ['none','neon','glow','shimmer','gradient'] && (data.profileStyle.nickEffect == 'none' || hasActiveTier(data, 'premium')))) &&
+        data.profileStyle.theme is string &&
+        data.profileStyle.theme in ['default', 'violet', 'ocean', 'ember'] &&
+        data.profileStyle.coverUrl is string &&
+        data.profileStyle.coverUrl.size() <= 500 &&
+        (
+          // Бесплатный профиль может использовать только стандартную тему.
+          data.profileStyle.theme == 'default' ||
+          hasActiveTier(data, 'lite') ||
+          hasActiveTier(data, 'premium')
+        ) &&
+        (
+          // Обложка разрешена только при действующей Premium-подписке.
+          data.profileStyle.coverUrl == '' ||
+          (
+            hasActiveTier(data, 'premium') &&
+            data.profileStyle.coverUrl.matches(
+              '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^\\s"<>]*)?$'
+            )
+          )
+        );
+    }
+
+    function hasActiveSubscription(userId, tier) {
+      let userPath = /databases/$(database)/documents/users/$(userId);
+      return exists(userPath) &&
+        get(userPath).data.subTier == tier &&
+        get(userPath).data.subExpiresAt is number &&
+        get(userPath).data.subExpiresAt > request.time.toMillis();
+    }
+
+
+    function isSafeUsername(name) {
+      return name is string &&
+        name.size() >= 1 &&
+        name.size() <= 30 &&
+        name.matches(
+          '^@?[a-zA-Zа-яА-ЯёЁ0-9 _.\\-]{1,29}$'
+        );
+    }
+
+
+    // ==========================================
+    // 2. USERS
+    // ==========================================
+
+    match /users/{userId} {
+
+      // Публичные профили.
+      // Приватные поля рекомендуется хранить отдельно.
+      allow read: if true;
+
+      // Создание собственного профиля.
+      allow create: if isOwner(userId) &&
+        isSafeUsername(request.resource.data.username) &&
+        hasNoPrivilegedFields() &&
+        (
+          !request.resource.data.keys().hasAny(['profileStyle']) ||
+          isValidProfileStyle(request.resource.data)
+        );
+
+      // Изменение профиля.
+      allow update: if isAdmin() ||
+        (
+          isOwner(userId) &&
+          hasNoPrivilegedChanges() &&
+          (
+            !request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasAny(['equippedCosmetics']) ||
+            hasValidEquippedCosmetics(request.resource.data)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasAny(['username']) ||
+            isSafeUsername(request.resource.data.username)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasAny(['profileStyle']) ||
+            isValidProfileStyle(request.resource.data)
+          )
+        );
+
+      // Удаление пользователей.
+      allow delete: if isAdmin();
+
+
+      // ===== ИСТОРИЯ ВХОДОВ =====
+
+      match /login_logs/{logId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId);
+        allow update, delete: if isAdmin();
+      }
+
+
+      // ===== УВЕДОМЛЕНИЯ ПОЛЬЗОВАТЕЛЯ =====
+
+      match /notifications/{notifId} {
+
+        allow read: if isOwner(userId) || isAdmin();
+
+        allow create: if isAdmin() ||
+          (
+            isOwner(userId) &&
+            request.resource.data.keys().hasOnly([
+              'type',
+              'title',
+              'body',
+              'read',
+              'createdAt'
+            ])
+          ) ||
+          (
+            isSignedIn() &&
+            request.auth.uid != userId &&
+            request.resource.data.keys().hasOnly([
+              'type',
+              'title',
+              'body',
+              'read',
+              'createdAt'
+            ]) &&
+            request.resource.data.type in [
+              'like',
+              'comment',
+              'subscribe'
+            ] &&
+            request.resource.data.read == false &&
+            request.resource.data.title is string &&
+            request.resource.data.title.size() <= 120 &&
+            request.resource.data.body is string &&
+            request.resource.data.body.size() <= 400
+          );
+
+        allow update: if isAdmin() ||
+          (
+            isOwner(userId) &&
+            onlyChanged(['read']) &&
+            request.resource.data.read == true
+          );
+
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+    }
+
+
+    // ==========================================
+    // 3. ГЛОБАЛЬНЫЕ УВЕДОМЛЕНИЯ
+    // ==========================================
+
+    match /notifications/{notifId} {
+
+      allow read: if true;
+
+      allow create: if isAdmin();
+
+      allow update: if isAdmin() ||
+        (
+          isSignedIn() &&
+          onlyChanged(['readBy']) &&
+          request.resource.data.readBy ==
+            resource.data.readBy.concat([request.auth.uid])
+        );
+
+      allow delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 4. ГОСТЕВАЯ КНИГА
+    // ==========================================
+
+    match /messages/{msgId} {
+
+      allow read: if true;
+
+      allow create: if isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.text is string &&
+        request.resource.data.text.size() <= 4000;
+
+      allow update: if isAdmin() ||
+
+        // Автор может редактировать текст.
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          onlyChanged(['text', 'editedAt'])
+        ) ||
+
+        // Просмотры.
+        (
+          isSignedIn() &&
+          onlyChanged(['views']) &&
+          request.resource.data.views is int &&
+          request.resource.data.views ==
+            resource.data.views + 1
+        ) ||
+
+        // Реакции и голосование.
+        (
+          isSignedIn() &&
+          onlyChanged(['votesUp', 'votesDown'])
+        ) ||
+
+        (
+          isSignedIn() &&
+          onlyChanged(['reactions'])
+        ) ||
+        // Подписчик может закреплять/откреплять только собственные публикации.
+        // Количество одновременных закреплений дополнительно ограничивается UI;
+        // строгий конкурентный лимит требует Cloud Function.
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          onlyChanged(['pinned','pinnedUntil']) &&
+          request.resource.data.pinned == true &&
+          request.resource.data.pinnedUntil == null &&
+          (hasActiveSubscription(request.auth.uid, 'lite') || hasActiveSubscription(request.auth.uid, 'premium'))
+        ) ||
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          resource.data.pinned == true &&
+          onlyChanged(['pinned','pinnedUntil']) &&
+          request.resource.data.pinned == false
+        );
+
+      allow delete: if isAdmin() ||
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid
+        );
+
+
+      // ===== КОММЕНТАРИИ =====
+
+      match /comments/{commentId} {
+
+        allow read: if true;
+
+        allow create: if isSignedIn() &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.text is string &&
+          request.resource.data.text.size() <= 2000;
+
+        allow delete: if isAdmin() ||
+          (
+            isSignedIn() &&
+            resource.data.userId == request.auth.uid
+          );
+
+        allow update: if false;
+      }
+    }
+
+
+    // ==========================================
+    // 5. ВИДЕО
+    // ==========================================
+
+    match /videos/{videoId} {
+
+      // Администратор видит всю очередь.
+      // Остальные видят только опубликованные видео
+      // и старые документы без поля status.
+      allow read: if isAdmin() ||
+        !('status' in resource.data) ||
+        resource.data.status == 'approved';
+
+      // Создание видео от своего имени.
+      // Нельзя создать видео с поддельным подтверждением оплаты.
+      allow create: if isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.keys().hasOnly([
+          'videoId',
+          'platform',
+          'thumbnailUrl',
+          'url',
+          'title',
+          'category',
+          'comment',
+          'userId',
+          'author',
+          'avatarUrl',
+          'createdAt',
+          'localTime',
+          'likes',
+          'status',
+          'isPaidPlacement',
+          'placementPrice',
+          'paymentCode',
+          'paymentVerified'
+        ]) &&
+        request.resource.data.videoId is string &&
+        request.resource.data.url is string &&
+        request.resource.data.title is string &&
+        request.resource.data.author is string &&
+        request.resource.data.likes == 0 &&
+        (
+          // Бесплатное предложение.
+          (
+            request.resource.data.category in [
+              'Смешные',
+              'Трукрайм',
+              'Разоблачения',
+              'Трейлеры',
+              'Разное'
+            ] &&
+            request.resource.data.status == 'approved' &&
+            (
+              !('isPaidPlacement' in request.resource.data) ||
+              request.resource.data.isPaidPlacement == false
+            ) &&
+            (
+              !('placementPrice' in request.resource.data) ||
+              request.resource.data.placementPrice == 0
+            ) &&
+            (
+              !('paymentVerified' in request.resource.data) ||
+              request.resource.data.paymentVerified == false
+            ) &&
+            !request.resource.data.keys().hasAny(['paymentCode'])
+          )
+          ||
+          // Платное предложение.
+          // Оно создаётся только в ожидании оплаты.
+          (
+            request.resource.data.category == 'Платно' &&
+            request.resource.data.status == 'pending_payment' &&
+            request.resource.data.isPaidPlacement == true &&
+            request.resource.data.placementPrice is number &&
+            request.resource.data.placementPrice >= 1 &&
+            request.resource.data.placementPrice <= 100000 &&
+            request.resource.data.paymentVerified == false &&
+            (
+              !('paymentCode' in request.resource.data) ||
+              (
+                request.resource.data.paymentCode is string &&
+                request.resource.data.paymentCode.size() >= 8 &&
+                request.resource.data.paymentCode.size() <= 100
+              )
+            )
+          )
+        );
+
+      allow update: if isAdmin() ||
+
+        // Автор может редактировать только свои обычные поля.
+        // Статус и подтверждение оплаты ему недоступны.
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          onlyChanged(['title', 'category', 'comment'])
+        ) ||
+
+        // Однократная установка paymentCode автором
+        // для созданной платной заявки.
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid &&
+          resource.data.isPaidPlacement == true &&
+          resource.data.status == 'pending_payment' &&
+          !('paymentCode' in resource.data) &&
+          onlyChanged(['paymentCode']) &&
+          request.resource.data.paymentCode is string &&
+          request.resource.data.paymentCode.size() >= 8 &&
+          request.resource.data.paymentCode.size() <= 100
+        ) ||
+
+        // Лайки разрешены только опубликованным видео.
+        (
+          isSignedIn() &&
+          resource.data.status == 'approved' &&
+          onlyChanged(['likes']) &&
+          request.resource.data.likes is int &&
+          (
+            request.resource.data.likes ==
+              resource.data.likes + 1 ||
+            request.resource.data.likes ==
+              resource.data.likes - 1
+          )
+        );
+
+      allow delete: if isAdmin() ||
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid
+        );
+    }
+
+
+    // ==========================================
+    // 6. СЕКРЕТЫ
+    // ==========================================
+
+    match /secrets/{secretId} {
+
+      allow read: if isAdmin() ||
+        resource.data.status == 'approved' ||
+        resource.data.status == 'published';
+
+      allow create: if isSignedIn() &&
+        request.resource.data.text is string &&
+        request.resource.data.text.size() > 0 &&
+        request.resource.data.text.size() <= 500 &&
+        request.resource.data.status == 'pending' &&
+        !request.resource.data.keys().hasAny([
+          'userId',
+          'admin',
+          'isAdmin'
+        ]);
+
+      allow update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 7. ЖАЛОБЫ / ДОНАТЫ / ЗАЯВКИ
+    // ==========================================
+
+    match /reports/{reportId} {
+
+      allow create: if isSignedIn() &&
+        (
+          !('userId' in request.resource.data) ||
+          request.resource.data.userId == request.auth.uid ||
+          request.resource.data.userId == null
+        );
+
+      allow read, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 8. ТОП ДОНАТОРОВ
+    // ==========================================
+
+    match /topDonators/{entryId} {
+
+      allow read: if true;
+
+      allow create, update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 9. ЗАЯВКИ НА ПЛАТНЫЕ ВИДЕО
+    // ==========================================
+
+    match /paidVideoRequests/{requestId} {
+
+      allow read: if isAdmin() ||
+        (
+          isSignedIn() &&
+          resource.data.userId == request.auth.uid
+        );
+
+      allow create: if isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.keys().hasOnly([
+          'userId',
+          'title',
+          'videoUrl',
+          'comment',
+          'amount',
+          'paymentCode',
+          'status',
+          'createdAt'
+        ]) &&
+        request.resource.data.title is string &&
+        request.resource.data.title.size() <= 150 &&
+        request.resource.data.videoUrl is string &&
+        request.resource.data.videoUrl.size() <= 2000 &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0 &&
+        request.resource.data.amount <= 100000 &&
+        request.resource.data.paymentCode is string &&
+        request.resource.data.paymentCode.size() <= 100;
+
+      allow update, delete: if isAdmin();
+    }
+
+
+    // ==========================================
+    // 11. MONTHLY ARCADE SCOREBOARD
+    // ==========================================
+    // Новый документный путь для каждого месяца автоматически начинает
+    // рейтинг с нуля; старые месяцы остаются архивом.
+    match /arcadeMonthlyScores/{monthId}/users/{userId} {
+      allow read: if true;
+
+      function validMonthlyScore() {
+        return request.resource.data.keys().hasOnly([
+          'uid','username','periodYear','periodMonth','points','gamesPlayed','bestReactionMs','updatedAt'
+        ]) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.username is string &&
+        request.resource.data.username.size() >= 1 &&
+        request.resource.data.username.size() <= 32 &&
+        request.resource.data.periodYear is int && request.resource.data.periodYear == request.time.year() &&
+        request.resource.data.periodMonth is int && request.resource.data.periodMonth == request.time.month() &&
+        request.resource.data.points is int &&
+        request.resource.data.points >= 0 &&
+        request.resource.data.points <= 1000000 &&
+        request.resource.data.gamesPlayed is int &&
+        request.resource.data.gamesPlayed >= 0 &&
+        request.resource.data.gamesPlayed <= 10000 &&
+        request.resource.data.updatedAt == request.time &&
+        (request.resource.data.bestReactionMs == null ||
+          (request.resource.data.bestReactionMs is int && request.resource.data.bestReactionMs >= 1 && request.resource.data.bestReactionMs <= 10000));
+      }
+
+      // Баллы и статистику меняют только доверенные Cloud Functions (Admin SDK).
+      // Клиент не может накручивать рейтинг прямой записью в Firestore.
+      allow create, update, delete: if isAdmin();
+    }
+
+
+
+    // ==========================================
+    // 12. ЭКОНОМИКА NEXORA
+    // Баланс и игровые награды защищены Cloud Functions. Платные заказы DA создаёт пользователь,
+    // а выдаёт администратор напрямую через Firestore-транзакцию после ручной проверки платежа.
+    // ==========================================
+
+    match /economyOrders/{orderId} {
+      function validCaseOrder() {
+        return request.resource.data.kind == 'case' &&
+          (
+            (request.resource.data.productId == 'starter' && request.resource.data.amount == 119 && request.resource.data.grantItemIds.hasOnly(['frame_cyan','badge_star','badge_gamepad','theme_midnight'])) ||
+            (request.resource.data.productId == 'neon' && request.resource.data.amount == 169 && request.resource.data.grantItemIds.hasOnly(['frame_violet','badge_pixel','badge_planet','theme_aurora','badge_code'])) ||
+            (request.resource.data.productId == 'legend' && request.resource.data.amount == 229 && request.resource.data.grantItemIds.hasOnly(['frame_ember','badge_dragon','badge_shield','theme_arcade','theme_forest'])) ||
+            (request.resource.data.productId == 'royal' && request.resource.data.amount == 299 && request.resource.data.grantItemIds.hasOnly(['frame_gold','frame_glitch','badge_crown','badge_comet','theme_sunset']))
+          );
+      }
+      function validCosmeticOrder() {
+        return request.resource.data.kind == 'cosmetic' &&
+          request.resource.data.grantItemIds == [request.resource.data.productId] &&
+          (
+            (request.resource.data.productId == 'frame_cyan' && request.resource.data.amount == 29) ||
+            (request.resource.data.productId == 'frame_violet' && request.resource.data.amount == 59) ||
+            (request.resource.data.productId == 'frame_gold' && request.resource.data.amount == 119) ||
+            (request.resource.data.productId == 'frame_glitch' && request.resource.data.amount == 99) ||
+            (request.resource.data.productId == 'frame_ember' && request.resource.data.amount == 49) ||
+            (request.resource.data.productId == 'badge_star' && request.resource.data.amount == 29) ||
+            (request.resource.data.productId == 'badge_crown' && request.resource.data.amount == 89) ||
+            (request.resource.data.productId == 'badge_pixel' && request.resource.data.amount == 49) ||
+            (request.resource.data.productId == 'badge_gamepad' && request.resource.data.amount == 35) ||
+            (request.resource.data.productId == 'badge_dragon' && request.resource.data.amount == 109) ||
+            (request.resource.data.productId == 'badge_planet' && request.resource.data.amount == 39) ||
+            (request.resource.data.productId == 'badge_music' && request.resource.data.amount == 29) ||
+            (request.resource.data.productId == 'badge_shield' && request.resource.data.amount == 69) ||
+            (request.resource.data.productId == 'theme_aurora' && request.resource.data.amount == 79) ||
+            (request.resource.data.productId == 'theme_midnight' && request.resource.data.amount == 39) ||
+            (request.resource.data.productId == 'theme_arcade' && request.resource.data.amount == 89) ||
+            (request.resource.data.productId == 'theme_forest' && request.resource.data.amount == 59) ||
+            (request.resource.data.productId == 'theme_sunset' && request.resource.data.amount == 59) ||
+            (request.resource.data.productId == 'badge_code' && request.resource.data.amount == 49) ||
+            (request.resource.data.productId == 'badge_comet' && request.resource.data.amount == 79)
+          );
+      }
+
+      allow read: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly(['userId','kind','productId','productName','amount','paymentCode','status','grantItemIds','provider','createdAt','paymentVerifiedAt','reviewedBy']) &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.provider == 'DonationAlerts' &&
+        request.resource.data.paymentCode is string &&
+        request.resource.data.paymentCode.matches('^NX-[A-F0-9]{12}$') &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.amount is number &&
+        request.resource.data.grantItemIds is list &&
+        request.resource.data.grantItemIds.size() > 0 &&
+        (validCaseOrder() || validCosmeticOrder());
+      allow update: if isAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid &&
+          resource.data.status == 'pending' &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','cancelledAt']) &&
+          request.resource.data.cancelledAt == request.time);
+      allow delete: if isAdmin();
+    }
+
+    match /dailyArcadeAwards/{awardId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /economyLedger/{entryId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ==========================================
+    // 10. ЗАПРЕТ ВСЕГО ОСТАЛЬНОГО
+    // ==========================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
